@@ -25,7 +25,8 @@ func Match(r io.Reader) bool {
 }
 
 type streamLayer struct {
-	ln net.Listener
+	ln   net.Listener
+	addr net.Addr
 }
 
 var _ raft.StreamLayer = (*streamLayer)(nil)
@@ -65,5 +66,10 @@ func (s *streamLayer) Close() error {
 }
 
 func (s *streamLayer) Addr() net.Addr {
-	return s.ln.Addr()
+	return s.addr
 }
+
+type advertiseAddr string
+
+func (advertiseAddr) Network() string  { return "tcp" }
+func (a advertiseAddr) String() string { return string(a) }
