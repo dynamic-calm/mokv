@@ -3,6 +3,7 @@ package server_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"github.com/dynamic-calm/mokv/kv"
 	"github.com/dynamic-calm/mokv/kv/kvtest"
 	"github.com/dynamic-calm/mokv/server"
+	"github.com/google/go-cmp/cmp"
 	"github.com/rs/zerolog/log"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -27,111 +29,73 @@ type cluster struct{}
 
 func (cluster) Servers() ([]kv.Server, error) { return nil, nil }
 
-func setupTestServer(t *testing.T) (api.KVClient, func()) {
-	t.Helper()
-	return startServer(t, &kvtest.Replicator{Store: kv.NewStore()})
-}
-
-func startServer(t *testing.T, r *kvtest.Replicator) (api.KVClient, func()) {
+func mustStartServer(t *testing.T, r *kvtest.Replicator) (api.KVClient, *grpc.Server) {
 	t.Helper()
 
-	listener, err := net.Listen("tcp", ":0")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("Setup: net.Listen(): %v", err)
 	}
+	srv := server.New(kv.NewService(r.Store, r, time.Now), cluster{}, log.Logger)
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(srv.Stop)
 
-	svc := kv.NewService(r.Store, r, time.Now)
-	srv := server.New(svc, cluster{}, log.Logger)
-
-	ready := make(chan bool)
-	go func() {
-		defer close(ready)
-		ready <- true
-		if err := srv.Serve(listener); err != nil {
-			t.Errorf("server error: %v", err)
-		}
-	}()
-
-	<-ready
-
-	clientConn, err := grpc.NewClient(
-		listener.Addr().String(),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
+	conn, err := grpc.NewClient(ln.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatalf("Setup: grpc.NewClient(): %v", err)
 	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return api.NewKVClient(conn), srv
+}
 
-	client := api.NewKVClient(clientConn)
-
-	cleanup := func() {
-		_ = clientConn.Close()
-		srv.Stop()
-		_ = listener.Close()
-	}
-
-	return client, cleanup
+func newReplicator() *kvtest.Replicator {
+	return &kvtest.Replicator{Store: kv.NewStore()}
 }
 
 func TestAPI(t *testing.T) {
 	t.Parallel()
 
-	client, cleanup := setupTestServer(t)
-	defer cleanup()
-
+	client, _ := mustStartServer(t, newReplicator())
 	ctx := t.Context()
 
-	t.Run("set and get value", func(t *testing.T) {
-		expected := []byte("test_value")
-		setReq := &api.SetRequest{Key: "test_key", Value: expected, Ttl: durationpb.New(time.Second * 5)}
-
-		setRes, err := client.Set(ctx, setReq)
+	t.Run("SetAndGet", func(t *testing.T) {
+		want := []byte("value")
+		res, err := client.Set(ctx, &api.SetRequest{Key: "key", Value: want, Ttl: durationpb.New(time.Minute)})
 		if err != nil {
-			t.Fatalf("Set() error = %v", err)
+			t.Fatalf("Set(%q) error = %v", "key", err)
 		}
-		if !setRes.Ok {
-			t.Fatal("Set() returned Ok = false, want true")
+		if !res.Ok {
+			t.Errorf("Set(%q).Ok = false, want true", "key")
 		}
 
-		getReq := &api.GetRequest{Key: "test_key"}
-		getRes, err := client.Get(ctx, getReq)
+		got, err := client.Get(ctx, &api.GetRequest{Key: "key"})
 		if err != nil {
-			t.Fatalf("Get() error = %v", err)
+			t.Fatalf("Get(%q) error = %v", "key", err)
 		}
-
-		if !bytes.Equal(getRes.Value, expected) {
-			t.Errorf("Get() = %q, want %q", getRes.Value, expected)
-		}
-	})
-
-	t.Run("get non-existent key returns not found", func(t *testing.T) {
-		_, err := client.Get(ctx, &api.GetRequest{Key: "unknown"})
-		if status.Code(err) != codes.NotFound {
-			t.Errorf("Get(%q) error = %v, want code %v", "unknown", err, codes.NotFound)
+		if !bytes.Equal(got.Value, want) {
+			t.Errorf("Get(%q) = %q, want %q", "key", got.Value, want)
 		}
 	})
 
-	t.Run("fails on missing ttl", func(t *testing.T) {
-		setReq := &api.SetRequest{
-			Key:   "test_key",
-			Value: []byte("test_value"),
-		}
-		_, err := client.Set(ctx, setReq)
-		if status.Code(err) != codes.InvalidArgument {
-			t.Errorf("Set() without ttl error = %v, want code %v", err, codes.InvalidArgument)
+	t.Run("GetMissingKey", func(t *testing.T) {
+		_, err := client.Get(ctx, &api.GetRequest{Key: "missing"})
+		if got, want := status.Code(err), codes.NotFound; got != want {
+			t.Errorf("Get(%q) code = %v, want %v (error: %v)", "missing", got, want, err)
 		}
 	})
 
-	t.Run("fails on non-positive ttl", func(t *testing.T) {
+	t.Run("SetMissingTTL", func(t *testing.T) {
+		_, err := client.Set(ctx, &api.SetRequest{Key: "key", Value: []byte("value")})
+		if got, want := status.Code(err), codes.InvalidArgument; got != want {
+			t.Errorf("Set(%q) without ttl code = %v, want %v (error: %v)", "key", got, want, err)
+		}
+	})
+
+	t.Run("SetNonPositiveTTL", func(t *testing.T) {
 		for _, ttl := range []time.Duration{0, -time.Second} {
-			setReq := &api.SetRequest{
-				Key:   "test_key",
-				Value: []byte("test_value"),
-				Ttl:   durationpb.New(ttl),
-			}
-			_, err := client.Set(ctx, setReq)
-			if status.Code(err) != codes.InvalidArgument {
-				t.Errorf("Set(ttl=%v) error = %v, want code %v", ttl, err, codes.InvalidArgument)
+			_, err := client.Set(ctx, &api.SetRequest{Key: "key", Value: []byte("value"), Ttl: durationpb.New(ttl)})
+			if got, want := status.Code(err), codes.InvalidArgument; got != want {
+				t.Errorf("Set(%q, ttl=%v) code = %v, want %v (error: %v)", "key", ttl, got, want, err)
 			}
 		}
 	})
@@ -140,37 +104,34 @@ func TestAPI(t *testing.T) {
 func TestWriteOnFollower(t *testing.T) {
 	t.Parallel()
 
-	client, cleanup := startServer(t, &kvtest.Replicator{Store: kv.NewStore(), Follower: true})
-	defer cleanup()
+	r := newReplicator()
+	r.Follower = true
+	client, _ := mustStartServer(t, r)
 
 	_, err := client.Set(t.Context(), &api.SetRequest{Key: "key", Ttl: durationpb.New(time.Minute)})
-	if status.Code(err) != codes.Unavailable {
-		t.Errorf("Set() on follower error = %v, want code %v", err, codes.Unavailable)
+	if got, want := status.Code(err), codes.Unavailable; got != want {
+		t.Errorf("Set(%q) on follower code = %v, want %v (error: %v)", "key", got, want, err)
 	}
 	_, err = client.Delete(t.Context(), &api.DeleteRequest{Key: "key"})
-	if status.Code(err) != codes.Unavailable {
-		t.Errorf("Delete() on follower error = %v, want code %v", err, codes.Unavailable)
+	if got, want := status.Code(err), codes.Unavailable; got != want {
+		t.Errorf("Delete(%q) on follower code = %v, want %v (error: %v)", "key", got, want, err)
 	}
 }
 
-func TestStream(t *testing.T) {
+func TestList(t *testing.T) {
 	t.Parallel()
 
-	client, cleanup := setupTestServer(t)
-	defer cleanup()
+	client, _ := mustStartServer(t, newReplicator())
+	ctx := t.Context()
 
-	ctx := context.Background()
-
-	testData := map[string][]byte{
+	want := map[string][]byte{
 		"key1": []byte("value1"),
 		"key2": []byte("value2"),
 		"key3": []byte("value3"),
 	}
-
-	for k, v := range testData {
-		_, err := client.Set(ctx, &api.SetRequest{Key: k, Value: v, Ttl: durationpb.New(time.Second * 5)})
-		if err != nil {
-			t.Fatalf("Setup: Set(): %v", err)
+	for k, v := range want {
+		if _, err := client.Set(ctx, &api.SetRequest{Key: k, Value: v, Ttl: durationpb.New(time.Minute)}); err != nil {
+			t.Fatalf("Setup: Set(%q): %v", k, err)
 		}
 	}
 
@@ -178,146 +139,90 @@ func TestStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("List() error = %v", err)
 	}
-
-	received := make(map[string]bool)
+	got := make(map[string][]byte)
 	for {
-		resp, err := stream.Recv()
-		if err == io.EOF {
+		res, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			t.Fatalf("stream.Recv() error = %v", err)
+			t.Fatalf("List() stream.Recv() error = %v", err)
 		}
-
-		found := false
-		for _, expected := range testData {
-			if bytes.Equal(resp.Value, expected) {
-				found = true
-				received[string(resp.Value)] = true
-				break
-			}
-		}
-		if !found {
-			t.Errorf("received unexpected value: %q", resp.Value)
-		}
+		got[res.Key] = res.Value
 	}
-
-	for _, v := range testData {
-		if !received[string(v)] {
-			t.Errorf("missing expected value: %q", v)
-		}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("List() returned diff (-want +got):\n%s", diff)
 	}
 }
 
 func TestListErrors(t *testing.T) {
 	t.Parallel()
 
-	client, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	t.Run("context cancellation", func(t *testing.T) {
-		ctx := context.Background()
-
-		_, err := client.Set(ctx, &api.SetRequest{
-			Key:   "test_key",
-			Value: []byte("test_value"),
-			Ttl:   durationpb.New(time.Second * 5),
-		})
-		if err != nil {
-			t.Fatalf("Setup: Set(): %v", err)
+	t.Run("ContextCanceled", func(t *testing.T) {
+		client, _ := mustStartServer(t, newReplicator())
+		req := &api.SetRequest{Key: "key", Value: []byte("value"), Ttl: durationpb.New(time.Minute)}
+		if _, err := client.Set(t.Context(), req); err != nil {
+			t.Fatalf("Setup: Set(%q): %v", "key", err)
 		}
 
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
+		ctx, cancel := context.WithCancel(t.Context())
 		stream, err := client.List(ctx, &emptypb.Empty{})
 		if err != nil {
 			t.Fatalf("List() error = %v", err)
 		}
-
 		cancel()
 
 		_, err = stream.Recv()
-		if status.Code(err) != codes.Canceled {
-			t.Errorf("stream.Recv() after cancel: got code %v, want %v", status.Code(err), codes.Canceled)
+		if got, want := status.Code(err), codes.Canceled; got != want {
+			t.Errorf("List() stream.Recv() after cancel code = %v, want %v (error: %v)", got, want, err)
 		}
 	})
 
-	t.Run("server shutdown during stream", func(t *testing.T) {
-		stream, err := client.List(context.Background(), &emptypb.Empty{})
+	t.Run("ServerStopped", func(t *testing.T) {
+		client, srv := mustStartServer(t, newReplicator())
+		stream, err := client.List(t.Context(), &emptypb.Empty{})
 		if err != nil {
 			t.Fatalf("List() error = %v", err)
 		}
-
-		go func() {
-			time.Sleep(100 * time.Millisecond)
-			cleanup()
-		}()
+		srv.Stop()
 
 		for {
 			_, err := stream.Recv()
-			if err != nil {
-				code := status.Code(err)
-				if code != codes.Unavailable && err != io.EOF {
-					t.Errorf("stream.Recv() after shutdown: got code %v, want %v or EOF", code, codes.Unavailable)
-				}
-				break
+			if err == nil {
+				continue
 			}
+			if code := status.Code(err); code != codes.Unavailable && !errors.Is(err, io.EOF) {
+				t.Errorf("List() stream.Recv() after Stop() code = %v, want %v or EOF (error: %v)", code, codes.Unavailable, err)
+			}
+			break
 		}
 	})
 }
 
-func TestConcurrency(t *testing.T) {
+func TestConcurrentSetAndGet(t *testing.T) {
 	t.Parallel()
 
-	client, cleanup := setupTestServer(t)
-	defer cleanup()
+	client, _ := mustStartServer(t, newReplicator())
+	ctx := t.Context()
 
-	ctx := context.Background()
-	expected := []byte("test_value")
-	const goroutines = 100
-
-	t.Run("concurrent sets", func(t *testing.T) {
-		var wg sync.WaitGroup
-
-		for i := range goroutines {
-			wg.Go(func() {
-				setReq := &api.SetRequest{
-					Key:   "test_key" + strconv.Itoa(i),
-					Value: expected,
-					Ttl:   durationpb.New(time.Second * 5),
-				}
-				setRes, err := client.Set(ctx, setReq)
-				if err != nil {
-					t.Errorf("Set() error = %v", err)
-					return
-				}
-				if !setRes.Ok {
-					t.Errorf("Set() returned Ok = false, want true")
-				}
-			})
-		}
-
-		wg.Wait()
-	})
-
-	t.Run("concurrent gets", func(t *testing.T) {
-		var wg sync.WaitGroup
-
-		for i := range goroutines {
-			wg.Go(func() {
-				getReq := &api.GetRequest{Key: "test_key" + strconv.Itoa(i)}
-				getRes, err := client.Get(ctx, getReq)
-				if err != nil {
-					t.Errorf("Get() error = %v", err)
-					return
-				}
-				if !bytes.Equal(getRes.Value, expected) {
-					t.Errorf("Get() = %q, want %q", getRes.Value, expected)
-				}
-			})
-		}
-
-		wg.Wait()
-	})
+	var wg sync.WaitGroup
+	for i := range 100 {
+		wg.Go(func() {
+			key := "key" + strconv.Itoa(i)
+			want := []byte(strconv.Itoa(i))
+			if _, err := client.Set(ctx, &api.SetRequest{Key: key, Value: want, Ttl: durationpb.New(time.Minute)}); err != nil {
+				t.Errorf("Set(%q) error = %v", key, err)
+				return
+			}
+			got, err := client.Get(ctx, &api.GetRequest{Key: key})
+			if err != nil {
+				t.Errorf("Get(%q) error = %v", key, err)
+				return
+			}
+			if !bytes.Equal(got.Value, want) {
+				t.Errorf("Get(%q) = %q, want %q", key, got.Value, want)
+			}
+		})
+	}
+	wg.Wait()
 }

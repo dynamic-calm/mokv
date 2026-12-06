@@ -1,7 +1,7 @@
 package discovery_test
 
 import (
-	"fmt"
+	"net"
 	"strconv"
 	"testing"
 	"time"
@@ -31,14 +31,13 @@ func (h *testHandler) Leave(id string) error {
 	return nil
 }
 
-func setupMember(t *testing.T, members []*discovery.Membership, port int) ([]*discovery.Membership, *testHandler) {
+func setupMember(t *testing.T, members []*discovery.Membership) ([]*discovery.Membership, *testHandler) {
 	t.Helper()
 	id := len(members)
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	cfg := discovery.Config{
 		NodeName: strconv.Itoa(id),
-		BindAddr: addr,
-		RPCAddr:  addr,
+		BindAddr: "127.0.0.1:0",
+		RPCAddr:  "127.0.0.1:0",
 	}
 
 	h := &testHandler{}
@@ -46,7 +45,7 @@ func setupMember(t *testing.T, members []*discovery.Membership, port int) ([]*di
 		h.joins = make(chan map[string]string, 3)
 		h.leaves = make(chan string, 3)
 	} else {
-		cfg.StartJoinAddrs = []string{seedAddr}
+		cfg.StartJoinAddrs = []string{seedAddr(t, members[0])}
 	}
 
 	m, err := discovery.New(h, cfg)
@@ -57,12 +56,21 @@ func setupMember(t *testing.T, members []*discovery.Membership, port int) ([]*di
 	return append(members, m), h
 }
 
-const seedAddr = "127.0.0.1:8000"
+func seedAddr(t *testing.T, seed *discovery.Membership) string {
+	t.Helper()
+	for _, m := range seed.Members() {
+		if m.Name == "0" {
+			return net.JoinHostPort(m.Addr.String(), strconv.Itoa(int(m.Port)))
+		}
+	}
+	t.Fatalf("Setup: seed member %q not found in %v", "0", seed.Members())
+	return ""
+}
 
 func TestMembership(t *testing.T) {
-	members, handler := setupMember(t, nil, 8000)
-	members, _ = setupMember(t, members, 8001)
-	members, _ = setupMember(t, members, 8002)
+	members, handler := setupMember(t, nil)
+	members, _ = setupMember(t, members)
+	members, _ = setupMember(t, members)
 
 	for range 2 {
 		select {

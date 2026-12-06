@@ -3,8 +3,10 @@ package mokv_test
 import (
 	"bytes"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -19,12 +21,13 @@ func TestRunE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Setup: os.Hostname(): %v", err)
 	}
+	ports := freePorts(t, 3)
 	cfg := &mokv.Config{
 		DataDir:     t.TempDir(),
 		NodeName:    hostname,
-		BindAddr:    "127.0.0.1:8401",
-		RPCPort:     8400,
-		MetricsPort: 4000,
+		BindAddr:    net.JoinHostPort("127.0.0.1", strconv.Itoa(ports[0])),
+		RPCPort:     ports[1],
+		MetricsPort: ports[2],
 		Bootstrap:   true,
 	}
 	m, err := mokv.New(cfg)
@@ -67,4 +70,18 @@ func TestRunE2E(t *testing.T) {
 	if res.StatusCode != http.StatusOK {
 		t.Errorf("GET /metrics status = %d, want %d", res.StatusCode, http.StatusOK)
 	}
+}
+
+func freePorts(t *testing.T, n int) []int {
+	t.Helper()
+	ports := make([]int, n)
+	for i := range ports {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("Setup: net.Listen(): %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+		ports[i] = ln.Addr().(*net.TCPAddr).Port
+	}
+	return ports
 }

@@ -167,7 +167,7 @@ func (n *Node) Leave(id string) error {
 // WaitForLeader blocks until the node sees a leader or timeout passes.
 func (n *Node) WaitForLeader(timeout time.Duration) error {
 	timeoutc := time.After(timeout)
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {

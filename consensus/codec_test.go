@@ -3,13 +3,13 @@ package consensus
 import (
 	"bytes"
 	"encoding/binary"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/dynamic-calm/mokv/api"
 	"github.com/dynamic-calm/mokv/kv"
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -32,14 +32,12 @@ func TestCodecRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatalf("decode(encode(%+v)) error = %v", cmd, err)
 		}
-		if !reflect.DeepEqual(got, cmd) {
-			t.Errorf("decode(encode(%+v)) = %+v, want unchanged", cmd, got)
+		if diff := cmp.Diff(cmd, got); diff != "" {
+			t.Errorf("decode(encode(%+v)) returned diff (-want +got):\n%s", cmd, diff)
 		}
 	}
 }
 
-// TestCodecCompatible checks entries match the format written before this
-// package owned it, when they were the api request messages.
 func TestCodecCompatible(t *testing.T) {
 	t.Parallel()
 
@@ -48,7 +46,7 @@ func TestCodecCompatible(t *testing.T) {
 	legacy := func(typ entryType, deadline []byte, msg proto.Message) []byte {
 		b, err := proto.Marshal(msg)
 		if err != nil {
-			t.Fatalf("proto.Marshal() error = %v", err)
+			t.Fatalf("Setup: proto.Marshal(): %v", err)
 		}
 		return append(append([]byte{byte(typ)}, deadline...), b...)
 	}
@@ -85,8 +83,8 @@ func TestCodecCompatible(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode(%x) error = %v", old, err)
 	}
-	if want := (kv.Set{Key: "key", Value: []byte("value")}); !reflect.DeepEqual(got, want) {
-		t.Errorf("decode(%x) = %+v, want %+v", old, got, want)
+	if diff := cmp.Diff(kv.Command(kv.Set{Key: "key", Value: []byte("value")}), got); diff != "" {
+		t.Errorf("decode(%x) returned diff (-want +got):\n%s", old, diff)
 	}
 }
 

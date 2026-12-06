@@ -1,8 +1,9 @@
 module github.com/dynamic-calm/mokv
 
-go 1.27.2
+go 1.27.4
 
 require (
+	github.com/google/go-cmp v0.7.0
 	github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.3
 	github.com/hashicorp/go-hclog v1.6.3
 	github.com/hashicorp/memberlist v0.5.4
