@@ -233,7 +233,8 @@ func newRaft(f raft.FSM, cfg Config) (*raft.Raft, error) {
 	if err != nil {
 		return nil, fmt.Errorf("creating snapshot store: %w", err)
 	}
-	transport := raft.NewNetworkTransport(&streamLayer{ln: cfg.Listener}, maxPool, raftTimeout, os.Stderr)
+	stream := &streamLayer{ln: cfg.Listener, addr: advertiseAddr(cfg.Addr)}
+	transport := raft.NewNetworkTransport(stream, maxPool, raftTimeout, os.Stderr)
 
 	config := raft.DefaultConfig()
 	config.Logger = logger.NewHCLogWrapper(log.With().Str("component", "raft").Logger())

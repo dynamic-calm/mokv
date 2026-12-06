@@ -3,6 +3,8 @@ package consensus_test
 import (
 	"errors"
 	"net"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,14 +20,15 @@ type testNode struct {
 
 func newNode(t *testing.T, id string, bootstrap bool) *testNode {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", ":0")
 	if err != nil {
 		t.Fatalf("Setup: net.Listen() for %s: %v", id, err)
 	}
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(ln.Addr().(*net.TCPAddr).Port))
 	store := kv.NewStore()
 	node, err := consensus.New(store, consensus.Config{
 		ID:        id,
-		Addr:      ln.Addr().String(),
+		Addr:      addr,
 		Listener:  ln,
 		DataDir:   t.TempDir(),
 		Bootstrap: bootstrap,
@@ -34,7 +37,7 @@ func newNode(t *testing.T, id string, bootstrap bool) *testNode {
 		t.Fatalf("Setup: consensus.New() for %s: %v", id, err)
 	}
 	t.Cleanup(func() { _ = node.Close() })
-	return &testNode{Node: node, store: store, addr: ln.Addr().String()}
+	return &testNode{Node: node, store: store, addr: addr}
 }
 
 func TestReplication(t *testing.T) {
@@ -112,6 +115,30 @@ func TestReplication(t *testing.T) {
 
 	if value, err := node2.store.Get("test-key2", time.Now()); err == nil {
 		t.Errorf("node2 Get(%q) = %q, nil, want error", "test-key2", value)
+	}
+}
+
+func TestNotLeaderNamesLeader(t *testing.T) {
+	t.Parallel()
+
+	leader := newNode(t, "node-1", true)
+	if err := leader.WaitForLeader(5 * time.Second); err != nil {
+		t.Fatalf("Setup: WaitForLeader(): %v", err)
+	}
+	follower := newNode(t, "node-2", false)
+	if err := leader.Join("node-2", follower.addr); err != nil {
+		t.Fatalf("Setup: Join(%q): %v", "node-2", err)
+	}
+	if err := follower.WaitForLeader(5 * time.Second); err != nil {
+		t.Fatalf("Setup: follower WaitForLeader(): %v", err)
+	}
+
+	err := follower.Propose(t.Context(), kv.Delete{Key: "key"})
+	if !errors.Is(err, kv.ErrNotLeader) {
+		t.Fatalf("follower Propose() = %v, want %v", err, kv.ErrNotLeader)
+	}
+	if !strings.Contains(err.Error(), leader.addr) {
+		t.Errorf("follower Propose() = %q, want it to name the leader at %q", err, leader.addr)
 	}
 }
 
