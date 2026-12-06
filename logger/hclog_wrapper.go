@@ -89,23 +89,27 @@ func (l *Logger) Error(format string, args ...any) {
 }
 
 func (l *Logger) IsTrace() bool {
-	return l.logger.GetLevel() == zerolog.TraceLevel
+	return l.enabled(zerolog.TraceLevel)
 }
 
 func (l *Logger) IsDebug() bool {
-	return l.logger.GetLevel() == zerolog.DebugLevel
+	return l.enabled(zerolog.DebugLevel)
 }
 
 func (l *Logger) IsInfo() bool {
-	return l.logger.GetLevel() == zerolog.InfoLevel
+	return l.enabled(zerolog.InfoLevel)
 }
 
 func (l *Logger) IsWarn() bool {
-	return l.logger.GetLevel() == zerolog.WarnLevel
+	return l.enabled(zerolog.WarnLevel)
 }
 
 func (l *Logger) IsError() bool {
-	return l.logger.GetLevel() == zerolog.ErrorLevel
+	return l.enabled(zerolog.ErrorLevel)
+}
+
+func (l *Logger) enabled(level zerolog.Level) bool {
+	return level >= l.logger.GetLevel() && level >= zerolog.GlobalLevel()
 }
 
 func (l *Logger) ImpliedArgs() []any {

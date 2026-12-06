@@ -38,6 +38,8 @@ func newNode(t *testing.T, id string, bootstrap bool) *testNode {
 }
 
 func TestReplication(t *testing.T) {
+	t.Parallel()
+
 	node1 := newNode(t, "node-1", true)
 	node2 := newNode(t, "node-2", false)
 
@@ -87,7 +89,7 @@ func TestReplication(t *testing.T) {
 	err = node1.Propose(t.Context(), kv.Set{
 		Key:       "ttl-key",
 		Value:     []byte("ttl-value"),
-		ExpiresAt: time.Now().Add(time.Second),
+		ExpiresAt: time.Now().Add(-time.Second),
 	})
 	if err != nil {
 		t.Fatalf("node1.Propose() = %v, want nil", err)
@@ -114,7 +116,10 @@ func TestReplication(t *testing.T) {
 }
 
 func TestClose(t *testing.T) {
-	t.Run("single node", func(t *testing.T) {
+	t.Parallel()
+
+	t.Run("SingleNode", func(t *testing.T) {
+		t.Parallel()
 		node := newNode(t, "node-1", true)
 		if err := node.WaitForLeader(5 * time.Second); err != nil {
 			t.Fatalf("node.WaitForLeader() = %v, want nil", err)
@@ -124,7 +129,8 @@ func TestClose(t *testing.T) {
 		}
 	})
 
-	t.Run("leader hands over", func(t *testing.T) {
+	t.Run("LeaderHandsOver", func(t *testing.T) {
+		t.Parallel()
 		node1 := newNode(t, "node-1", true)
 		if err := node1.WaitForLeader(5 * time.Second); err != nil {
 			t.Fatalf("node1.WaitForLeader() = %v, want nil", err)

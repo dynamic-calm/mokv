@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/dynamic-calm/mokv/kv"
+	"github.com/google/go-cmp/cmp"
 )
 
 func mustApply(t *testing.T, s *kv.Store, cmd kv.Command) {
@@ -25,10 +26,10 @@ func TestStoreSetAndGet(t *testing.T) {
 		key   string
 		value []byte
 	}{
-		{name: "simple string value", key: "key1", value: []byte("value1")},
-		{name: "empty value", key: "key2", value: []byte{}},
-		{name: "nil value", key: "key3", value: nil},
-		{name: "binary data", key: "key4", value: []byte{0x00, 0xFF, 0x10, 0xAB}},
+		{name: "String", key: "key1", value: []byte("value1")},
+		{name: "Empty", key: "key2", value: []byte{}},
+		{name: "Nil", key: "key3", value: nil},
+		{name: "Binary", key: "key4", value: []byte{0x00, 0xFF, 0x10, 0xAB}},
 	}
 
 	for _, tt := range tests {
@@ -75,7 +76,7 @@ func TestStoreUpdate(t *testing.T) {
 func TestStoreDelete(t *testing.T) {
 	t.Parallel()
 
-	t.Run("delete existing key", func(t *testing.T) {
+	t.Run("Existing", func(t *testing.T) {
 		s := kv.NewStore()
 		mustApply(t, s, kv.Set{Key: "key", Value: []byte("value")})
 		mustApply(t, s, kv.Delete{Key: "key"})
@@ -85,7 +86,7 @@ func TestStoreDelete(t *testing.T) {
 		}
 	})
 
-	t.Run("delete nonexistent key", func(t *testing.T) {
+	t.Run("Nonexistent", func(t *testing.T) {
 		mustApply(t, kv.NewStore(), kv.Delete{Key: "nonexistent"})
 	})
 }
@@ -93,7 +94,7 @@ func TestStoreDelete(t *testing.T) {
 func TestStoreList(t *testing.T) {
 	t.Parallel()
 
-	t.Run("empty store", func(t *testing.T) {
+	t.Run("Empty", func(t *testing.T) {
 		var count int
 		for range kv.NewStore().List(time.Now()) {
 			count++
@@ -103,7 +104,7 @@ func TestStoreList(t *testing.T) {
 		}
 	})
 
-	t.Run("multiple entries", func(t *testing.T) {
+	t.Run("Multiple", func(t *testing.T) {
 		s := kv.NewStore()
 		want := map[string]string{"key1": "value1", "key2": "value2", "key3": "value3"}
 		for k, v := range want {
@@ -114,13 +115,8 @@ func TestStoreList(t *testing.T) {
 		for e := range s.List(time.Now()) {
 			got[e.Key] = string(e.Value)
 		}
-		if len(got) != len(want) {
-			t.Errorf("List() returned %d entries, want %d", len(got), len(want))
-		}
-		for k, v := range want {
-			if got[k] != v {
-				t.Errorf("List() entry %q = %q, want %q", k, got[k], v)
-			}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("List() returned diff (-want +got):\n%s", diff)
 		}
 	})
 }
@@ -171,7 +167,7 @@ func TestStoreExpiry(t *testing.T) {
 
 	now := time.Now()
 
-	t.Run("expired key is hidden and reported", func(t *testing.T) {
+	t.Run("HidesAndReportsExpired", func(t *testing.T) {
 		s := kv.NewStore()
 		expiresAt := now.Add(-time.Second)
 		mustApply(t, s, kv.Set{Key: "old", Value: []byte("old"), ExpiresAt: expiresAt})
@@ -192,7 +188,7 @@ func TestStoreExpiry(t *testing.T) {
 		}
 	})
 
-	t.Run("expire removes matching deadline", func(t *testing.T) {
+	t.Run("ExpireRemovesMatchingDeadline", func(t *testing.T) {
 		s := kv.NewStore()
 		expiresAt := now.Add(-time.Second)
 		mustApply(t, s, kv.Set{Key: "key", Value: []byte("value"), ExpiresAt: expiresAt})
@@ -203,7 +199,7 @@ func TestStoreExpiry(t *testing.T) {
 		}
 	})
 
-	t.Run("expire keeps overwritten key", func(t *testing.T) {
+	t.Run("ExpireKeepsOverwritten", func(t *testing.T) {
 		s := kv.NewStore()
 		expiresAt := now.Add(-time.Second)
 		mustApply(t, s, kv.Set{Key: "key", Value: []byte("old"), ExpiresAt: expiresAt})

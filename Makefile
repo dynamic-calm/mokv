@@ -15,7 +15,7 @@ compile:
 
 .PHONY: test
 test:
-	go test -cover -race ./...
+	go test -cover -race -shuffle=on ./...
 
 .PHONY: build
 build:

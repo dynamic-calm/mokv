@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/dynamic-calm/mokv/kv"
+	"github.com/google/go-cmp/cmp"
 	"github.com/hashicorp/raft"
 )
 
@@ -23,19 +24,16 @@ func (s *testSink) Close() error  { return nil }
 func TestSnapshotRestore(t *testing.T) {
 	expiresAt := time.Unix(0, time.Now().Add(time.Hour).UnixNano())
 	expiredAt := time.Unix(0, time.Now().Add(-time.Hour).UnixNano())
-	want := map[string]struct {
-		value     []byte
-		expiresAt time.Time
-	}{
-		"expiring": {[]byte("a"), expiresAt},
-		"expired":  {[]byte("b"), expiredAt},
-		"forever":  {[]byte("c"), time.Time{}},
+	want := map[string]kv.Entry{
+		"expiring": {Key: "expiring", Value: []byte("a"), ExpiresAt: expiresAt},
+		"expired":  {Key: "expired", Value: []byte("b"), ExpiresAt: expiredAt},
+		"forever":  {Key: "forever", Value: []byte("c")},
 	}
 
 	src := kv.NewStore()
-	for k, v := range want {
-		if err := src.Apply(kv.Set{Key: k, Value: v.value, ExpiresAt: v.expiresAt}); err != nil {
-			t.Fatalf("Apply() error = %v", err)
+	for _, e := range want {
+		if err := src.Apply(kv.Set(e)); err != nil {
+			t.Fatalf("Setup: Apply(): %v", err)
 		}
 	}
 
@@ -50,25 +48,17 @@ func TestSnapshotRestore(t *testing.T) {
 
 	dst := kv.NewStore()
 	if err := dst.Apply(kv.Set{Key: "stale", Value: []byte("stale")}); err != nil {
-		t.Fatalf("Apply() error = %v", err)
+		t.Fatalf("Setup: Apply(): %v", err)
 	}
 	if err := (&fsm{store: dst}).Restore(io.NopCloser(&sink)); err != nil {
 		t.Fatalf("Restore() error = %v", err)
 	}
 
-	got := 0
+	got := make(map[string]kv.Entry)
 	for e := range dst.All() {
-		got++
-		w, ok := want[e.Key]
-		if !ok {
-			t.Errorf("Restore() kept unexpected key %q", e.Key)
-			continue
-		}
-		if !bytes.Equal(e.Value, w.value) || !e.ExpiresAt.Equal(w.expiresAt) {
-			t.Errorf("key %q = (%q, %v), want (%q, %v)", e.Key, e.Value, e.ExpiresAt, w.value, w.expiresAt)
-		}
+		got[e.Key] = e
 	}
-	if got != len(want) {
-		t.Errorf("Restore() restored %d keys, want %d", got, len(want))
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Restore(Snapshot()) returned diff (-want +got):\n%s", diff)
 	}
 }
