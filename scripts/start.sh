@@ -42,11 +42,11 @@ main() {
     log "Checking for existing mokv deployment..."
     if helm list 2>/dev/null | grep -q 'mokv'; then
         log "Existing deployment found. Upgrading mokv deployment..."
-        helm upgrade mokv deploy/mokv || error "Failed to upgrade mokv deployment"
+        helm upgrade mokv deploy/mokv --server-side=true --force-conflicts || error "Failed to upgrade mokv deployment"
         log "Deployment upgraded successfully"
     else
         log "No existing deployment found. Deploying mokv..."
-        helm install mokv deploy/mokv || error "Failed to deploy mokv"
+        helm install mokv deploy/mokv --server-side=true || error "Failed to deploy mokv"
         log "Deployment created successfully"
     fi
 

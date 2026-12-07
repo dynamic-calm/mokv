@@ -9,6 +9,9 @@ spec:
     matchLabels: {{ include "mokv.selectorLabels" . | nindent 6 }}
   serviceName: {{ include "mokv.fullname" . }}
   replicas: {{ .Values.replicas }}
+  # Pods must not wait for each other to be ready: after all of them stop, a
+  # pod gets a leader only once a majority is back.
+  podManagementPolicy: Parallel
   template:
     metadata:
       name: {{ include "mokv.fullname" . }}
@@ -27,7 +30,7 @@ spec:
             data-dir: /var/run/mokv/data
             rpc-port: {{ .Values.rpcPort }}
             bind-addr: "$HOSTNAME.mokv.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.serfPort }}"
-            $([ $ID != 0 ] && echo 'start-join-addrs: "mokv-0.mokv.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.serfPort }}"')
+            start-join-addrs: "{{ include "mokv.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.serfPort }}"
             bootstrap: $([ $ID = 0 ] && echo true || echo false )
             EOD
         volumeMounts:

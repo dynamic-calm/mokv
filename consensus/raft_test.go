@@ -10,6 +10,7 @@ import (
 
 	"github.com/dynamic-calm/mokv/consensus"
 	"github.com/dynamic-calm/mokv/kv"
+	"github.com/google/go-cmp/cmp"
 )
 
 type testNode struct {
@@ -164,6 +165,69 @@ func TestHasLeader(t *testing.T) {
 	}
 }
 
+func TestJoinAndLeave(t *testing.T) {
+	t.Parallel()
+
+	leader := newNode(t, "node-1", true)
+	if err := leader.WaitForLeader(5 * time.Second); err != nil {
+		t.Fatalf("Setup: WaitForLeader(): %v", err)
+	}
+	follower := newNode(t, "node-2", false)
+
+	for range 2 {
+		if err := leader.Join("node-2", follower.addr); err != nil {
+			t.Fatalf("Join(%q) = %v, want nil", "node-2", err)
+		}
+	}
+	assertServers(t, leader, "node-1", "node-2")
+
+	if err := follower.WaitForLeader(5 * time.Second); err != nil {
+		t.Fatalf("follower WaitForLeader() = %v, want nil", err)
+	}
+	if err := follower.Join("node-3", "127.0.0.1:1"); !errors.Is(err, kv.ErrNotLeader) {
+		t.Errorf("follower Join() = %v, want %v", err, kv.ErrNotLeader)
+	}
+	if err := follower.Leave("node-1"); !errors.Is(err, kv.ErrNotLeader) {
+		t.Errorf("follower Leave() = %v, want %v", err, kv.ErrNotLeader)
+	}
+
+	for range 2 {
+		if err := leader.Leave("node-2"); err != nil {
+			t.Fatalf("Leave(%q) = %v, want nil", "node-2", err)
+		}
+	}
+	assertServers(t, leader, "node-1")
+}
+
+func TestTransferLeadership(t *testing.T) {
+	t.Parallel()
+
+	alone := newNode(t, "node-1", true)
+	if err := alone.WaitForLeader(5 * time.Second); err != nil {
+		t.Fatalf("Setup: WaitForLeader(): %v", err)
+	}
+	if err := alone.TransferLeadership(); err != nil {
+		t.Errorf("TransferLeadership() with no other voter = %v, want nil", err)
+	}
+	if !alone.IsLeader() {
+		t.Errorf("IsLeader() after TransferLeadership() with no other voter = false, want true")
+	}
+
+	follower := newNode(t, "node-2", false)
+	if err := alone.Join("node-2", follower.addr); err != nil {
+		t.Fatalf("Setup: Join(%q): %v", "node-2", err)
+	}
+	waitFor(t, "the follower to see the leader", follower.HasLeader)
+	if err := follower.TransferLeadership(); err != nil {
+		t.Errorf("follower TransferLeadership() = %v, want nil", err)
+	}
+
+	if err := alone.TransferLeadership(); err != nil {
+		t.Fatalf("TransferLeadership() = %v, want nil", err)
+	}
+	waitFor(t, "the follower to lead", follower.IsLeader)
+}
+
 func TestClose(t *testing.T) {
 	t.Parallel()
 
@@ -203,6 +267,21 @@ func TestClose(t *testing.T) {
 			return followers[0].IsLeader() || followers[1].IsLeader()
 		})
 	})
+}
+
+func assertServers(t *testing.T, n *testNode, want ...string) {
+	t.Helper()
+	servers, err := n.Servers()
+	if err != nil {
+		t.Fatalf("Servers() = %v, want nil", err)
+	}
+	var got []string
+	for _, s := range servers {
+		got = append(got, s.ID)
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Servers() IDs mismatch (-want +got):\n%s", diff)
+	}
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {

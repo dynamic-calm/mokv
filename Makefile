@@ -31,11 +31,11 @@ kind-load:
 
 .PHONY: deploy
 deploy:
-	helm install mokv deploy/mokv
+	helm install mokv deploy/mokv --server-side=true
 
 .PHONY: upgrade
 upgrade:
-	helm upgrade mokv deploy/mokv
+	helm upgrade mokv deploy/mokv --server-side=true --force-conflicts
 
 .PHONY: redeploy
 redeploy: docker-build kind-load

@@ -31,6 +31,8 @@ import (
 const (
 	expireInterval    = time.Second
 	readinessInterval = time.Second
+	reconcileInterval = 10 * time.Second
+	drainTimeout      = 10 * time.Second
 	shutdownTimeout   = 25 * time.Second
 )
 
@@ -188,6 +190,11 @@ func (n *Node) Listen(ctx context.Context) error {
 	})
 
 	g.Go(func() error {
+		n.reconcileMembers(ctx)
+		return nil
+	})
+
+	g.Go(func() error {
 		log.Info().Msg("multiplexer (RAFT, gRPC) listening...")
 		if err := n.cmux.Serve(); err != nil && !errors.Is(err, net.ErrClosed) {
 			return fmt.Errorf("serving multiplexer: %w", err)
@@ -229,13 +236,33 @@ func (n *Node) reportReadiness(ctx context.Context) {
 	}
 }
 
+func (n *Node) reconcileMembers(ctx context.Context) {
+	ticker := time.NewTicker(reconcileInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-n.raft.LeadershipChanges():
+		case <-ticker.C:
+		}
+		if !n.raft.IsLeader() {
+			continue
+		}
+		if err := n.membership.Reconcile(); err != nil {
+			log.Error().Err(err).Msg("failed to reconcile cluster members")
+		}
+	}
+}
+
 func (n *Node) close(ctx context.Context) error {
 	n.health.Shutdown()
+	n.drain(ctx)
 
 	var errs []error
 
-	if err := n.metricsServer.Shutdown(ctx); err != nil {
-		errs = append(errs, fmt.Errorf("shutting down metrics server: %w", err))
+	if err := n.raft.TransferLeadership(); err != nil {
+		errs = append(errs, fmt.Errorf("transferring leadership: %w", err))
 	}
 
 	if err := n.membership.Leave(); err != nil {
@@ -246,13 +273,31 @@ func (n *Node) close(ctx context.Context) error {
 		errs = append(errs, fmt.Errorf("closing raft: %w", err))
 	}
 
-	n.grpcServer.GracefulStop()
+	if err := n.metricsServer.Shutdown(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("shutting down metrics server: %w", err))
+	}
 
 	if err := n.meterProvider.Shutdown(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("shutting down meter provider: %w", err))
 	}
 
 	return errors.Join(errs...)
+}
+
+func (n *Node) drain(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, drainTimeout)
+	defer cancel()
+
+	stopped := make(chan struct{})
+	go func() {
+		n.grpcServer.GracefulStop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		n.grpcServer.Stop()
+	}
 }
 
 var kvServiceName = api.KV_ServiceDesc.ServiceName

@@ -98,7 +98,7 @@ func setupFlags(cmd *cobra.Command) error {
 	cmd.Flags().String("node-name", hostname, "Unique server ID.")
 	cmd.Flags().String("bind-addr", defaultBindAddr, "Address to bind Serf on.")
 	cmd.Flags().Int("rpc-port", defaultRPCPort, "Port for RPC clients (and Raft) connections.")
-	cmd.Flags().StringSlice("start-join-addrs", nil, "Serf addresses to join.")
+	cmd.Flags().StringSlice("start-join-addrs", nil, "Serf addresses to join. Joining is retried until it succeeds.")
 	cmd.Flags().Bool("bootstrap", false, "Bootstrap the cluster.")
 	cmd.Flags().Int("metrics-port", defaultMetricsPort, "Port for metrics server.")
 	cmd.Flags().String("log-level", getEnvOrDefault("LOG_LEVEL", "INFO"), "Log level.")

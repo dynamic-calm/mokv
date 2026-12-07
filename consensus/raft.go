@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/dynamic-calm/mokv/kv"
@@ -115,13 +116,13 @@ func (r *Raft) IsLeader() bool {
 
 // Servers returns the servers in the Raft configuration.
 func (r *Raft) Servers() ([]kv.Server, error) {
-	future := r.raft.GetConfiguration()
-	if err := future.Error(); err != nil {
-		return nil, fmt.Errorf("getting raft configuration: %w", err)
+	config, err := r.configuration()
+	if err != nil {
+		return nil, err
 	}
 	_, leaderID := r.raft.LeaderWithID()
 	var servers []kv.Server
-	for _, s := range future.Configuration().Servers {
+	for _, s := range config {
 		servers = append(servers, kv.Server{
 			ID:       string(s.ID),
 			Addr:     string(s.Address),
@@ -131,38 +132,61 @@ func (r *Raft) Servers() ([]kv.Server, error) {
 	return servers, nil
 }
 
-// Join adds the node with id at addr to the cluster as a voter. It must run
-// on the leader; elsewhere it returns an error wrapping kv.ErrNotLeader.
+// Join adds the node with id at addr to the cluster as a voter. Joining a
+// node that is already a voter at addr does nothing. It must run on the
+// leader; elsewhere it returns an error wrapping kv.ErrNotLeader.
 func (r *Raft) Join(id, addr string) error {
-	log.Info().Str("id", id).Str("addr", addr).Msg("attempting to join")
-
 	if !r.IsLeader() {
 		return r.notLeader()
 	}
-
+	servers, err := r.configuration()
+	if err != nil {
+		return err
+	}
 	serverID := raft.ServerID(id)
 	serverAddr := raft.ServerAddress(addr)
-	future := r.raft.GetConfiguration()
-	if err := future.Error(); err != nil {
-		return fmt.Errorf("getting raft configuration: %w", err)
-	}
-	for _, s := range future.Configuration().Servers {
-		if s.ID == serverID && s.Address == serverAddr {
-			log.Info().Str("id", id).Msg("server already joined")
-			return nil
-		}
+	if slices.ContainsFunc(servers, func(s raft.Server) bool {
+		return s.ID == serverID && s.Address == serverAddr
+	}) {
+		return nil
 	}
 
 	if err := r.raft.AddVoter(serverID, serverAddr, 0, raftTimeout).Error(); err != nil {
 		return fmt.Errorf("adding voter %q: %w", id, err)
 	}
-	log.Info().Str("id", id).Msg("successfully added voter")
+	log.Info().Str("id", id).Str("addr", addr).Msg("added voter")
 	return nil
 }
 
-// Leave removes the node with id from the cluster.
+// Leave removes the node with id from the cluster. Removing a node that is
+// not in the cluster does nothing. It must run on the leader; elsewhere it
+// returns an error wrapping kv.ErrNotLeader.
 func (r *Raft) Leave(id string) error {
-	return r.raft.RemoveServer(raft.ServerID(id), 0, 0).Error()
+	if !r.IsLeader() {
+		return r.notLeader()
+	}
+	servers, err := r.configuration()
+	if err != nil {
+		return err
+	}
+	serverID := raft.ServerID(id)
+	if !slices.ContainsFunc(servers, func(s raft.Server) bool { return s.ID == serverID }) {
+		return nil
+	}
+
+	if err := r.raft.RemoveServer(serverID, 0, raftTimeout).Error(); err != nil {
+		return fmt.Errorf("removing server %q: %w", id, err)
+	}
+	log.Info().Str("id", id).Msg("removed server")
+	return nil
+}
+
+// LeadershipChanges returns a channel that receives true when this node
+// becomes the leader and false when it stops being the leader. It is meant
+// for a single receiver. Changes the receiver is not ready for are dropped,
+// except the latest one.
+func (r *Raft) LeadershipChanges() <-chan bool {
+	return r.raft.LeaderCh()
 }
 
 // HasLeader reports whether the node knows of a Raft leader.
@@ -192,10 +216,8 @@ func (r *Raft) WaitForLeader(timeout time.Duration) error {
 // Raft down. Raft is shut down even if the handover fails.
 func (r *Raft) Close() error {
 	var errs []error
-	if r.IsLeader() {
-		if err := r.transferLeadership(); err != nil {
-			errs = append(errs, err)
-		}
+	if err := r.TransferLeadership(); err != nil {
+		errs = append(errs, err)
 	}
 	if err := r.raft.Shutdown().Error(); err != nil {
 		errs = append(errs, fmt.Errorf("shutting down raft: %w", err))
@@ -203,20 +225,34 @@ func (r *Raft) Close() error {
 	return errors.Join(errs...)
 }
 
-func (r *Raft) transferLeadership() error {
-	future := r.raft.GetConfiguration()
-	if err := future.Error(); err != nil {
-		return fmt.Errorf("getting raft configuration: %w", err)
+// TransferLeadership hands leadership over to another voter if this node is
+// the leader. It does nothing if this node is not the leader or there is no
+// other voter.
+func (r *Raft) TransferLeadership() error {
+	if !r.IsLeader() {
+		return nil
 	}
-	for _, s := range future.Configuration().Servers {
-		if s.ID != r.id && s.Suffrage == raft.Voter {
-			if err := r.raft.LeadershipTransfer().Error(); err != nil {
-				return fmt.Errorf("transferring leadership: %w", err)
-			}
-			return nil
-		}
+	servers, err := r.configuration()
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(servers, func(s raft.Server) bool {
+		return s.ID != r.id && s.Suffrage == raft.Voter
+	}) {
+		return nil
+	}
+	if err := r.raft.LeadershipTransfer().Error(); err != nil {
+		return fmt.Errorf("transferring leadership: %w", err)
 	}
 	return nil
+}
+
+func (r *Raft) configuration() ([]raft.Server, error) {
+	future := r.raft.GetConfiguration()
+	if err := future.Error(); err != nil {
+		return nil, fmt.Errorf("getting raft configuration: %w", err)
+	}
+	return future.Configuration().Servers, nil
 }
 
 func (r *Raft) notLeader() error {
