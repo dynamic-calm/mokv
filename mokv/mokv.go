@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dynamic-calm/mokv/api"
 	"github.com/dynamic-calm/mokv/consensus"
 	"github.com/dynamic-calm/mokv/discovery"
 	"github.com/dynamic-calm/mokv/kv"
@@ -22,12 +23,15 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/stats/opentelemetry"
 )
 
 const (
-	expireInterval  = time.Second
-	shutdownTimeout = 25 * time.Second
+	expireInterval    = time.Second
+	readinessInterval = time.Second
+	shutdownTimeout   = 25 * time.Second
 )
 
 // Config configures a node.
@@ -53,9 +57,10 @@ type Config struct {
 // with Raft, with cluster membership through Serf.
 type Node struct {
 	svc           *kv.Service
-	node          *consensus.Node
+	raft          *consensus.Raft
 	membership    *discovery.Membership
 	grpcServer    *grpc.Server
+	health        *health.Server
 	grpcLn        net.Listener
 	cmux          cmux.CMux
 	meterProvider *metric.MeterProvider
@@ -86,7 +91,7 @@ func New(cfg *Config) (_ *Node, err error) {
 	grpcLn := mux.Match(cmux.Any())
 
 	store := kv.NewStore()
-	node, err := consensus.New(store, consensus.Config{
+	raft, err := consensus.New(store, consensus.Config{
 		ID:        cfg.NodeName,
 		Addr:      rpcAddr,
 		Listener:  raftLn,
@@ -98,21 +103,31 @@ func New(cfg *Config) (_ *Node, err error) {
 	}
 	defer func() {
 		if err != nil {
-			_ = node.Close()
+			_ = raft.Close()
 		}
 	}()
-	svc := kv.NewService(store, node, time.Now)
+	svc := kv.NewService(store, raft, time.Now)
 
 	exp, err := prometheus.New()
 	if err != nil {
 		return nil, fmt.Errorf("creating prometheus exporter: %w", err)
 	}
 	meterProvider := metric.NewMeterProvider(metric.WithReader(exp))
-	grpcServer := server.New(svc, node, log.Logger, opentelemetry.ServerOption(opentelemetry.Options{
-		MetricsOptions: opentelemetry.MetricsOptions{MeterProvider: meterProvider},
-	}))
+	healthSrv := health.NewServer()
+	healthSrv.SetServingStatus(kvServiceName, healthpb.HealthCheckResponse_NOT_SERVING)
+	grpcServer := server.New(
+		svc,
+		raft,
+		healthSrv,
+		log.Logger,
+		opentelemetry.ServerOption(
+			opentelemetry.Options{
+				MetricsOptions: opentelemetry.MetricsOptions{
+					MeterProvider: meterProvider,
+				},
+			}))
 
-	membership, err := discovery.New(node, discovery.Config{
+	membership, err := discovery.New(raft, discovery.Config{
 		NodeName:       cfg.NodeName,
 		BindAddr:       cfg.BindAddr,
 		RPCAddr:        rpcAddr,
@@ -124,9 +139,10 @@ func New(cfg *Config) (_ *Node, err error) {
 
 	return &Node{
 		svc:           svc,
-		node:          node,
+		raft:          raft,
 		membership:    membership,
 		grpcServer:    grpcServer,
+		health:        healthSrv,
 		grpcLn:        grpcLn,
 		cmux:          mux,
 		meterProvider: meterProvider,
@@ -139,36 +155,41 @@ func New(cfg *Config) (_ *Node, err error) {
 
 // Listen serves gRPC, Raft and metrics until ctx is done or a signal is
 // received, then shuts the node down.
-func (m *Node) Listen(ctx context.Context) error {
+func (n *Node) Listen(ctx context.Context) error {
 	ctx, cancel := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
 	g, ctx := errgroup.WithContext(ctx)
 
 	g.Go(func() error {
-		log.Info().Str("addr", m.metricsServer.Addr).Msg("metrics server listening...")
-		if err := m.metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Info().Str("addr", n.metricsServer.Addr).Msg("metrics server listening...")
+		if err := n.metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			return fmt.Errorf("serving metrics: %w", err)
 		}
 		return nil
 	})
 
 	g.Go(func() error {
-		log.Info().Str("addr", m.grpcLn.Addr().String()).Msg("gRPC server listening...")
-		if err := m.grpcServer.Serve(m.grpcLn); err != nil {
+		log.Info().Str("addr", n.grpcLn.Addr().String()).Msg("gRPC server listening...")
+		if err := n.grpcServer.Serve(n.grpcLn); err != nil {
 			return fmt.Errorf("serving gRPC: %w", err)
 		}
 		return nil
 	})
 
 	g.Go(func() error {
-		m.svc.RunExpiry(ctx, expireInterval)
+		n.svc.RunExpiry(ctx, expireInterval)
+		return nil
+	})
+
+	g.Go(func() error {
+		n.reportReadiness(ctx)
 		return nil
 	})
 
 	g.Go(func() error {
 		log.Info().Msg("multiplexer (RAFT, gRPC) listening...")
-		if err := m.cmux.Serve(); err != nil && !errors.Is(err, net.ErrClosed) {
+		if err := n.cmux.Serve(); err != nil && !errors.Is(err, net.ErrClosed) {
 			return fmt.Errorf("serving multiplexer: %w", err)
 		}
 		return nil
@@ -179,7 +200,7 @@ func (m *Node) Listen(ctx context.Context) error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 
-		if err := m.close(shutdownCtx); err != nil {
+		if err := n.close(shutdownCtx); err != nil {
 			log.Error().Err(err).Msg("shutdown error")
 		}
 	}()
@@ -187,29 +208,54 @@ func (m *Node) Listen(ctx context.Context) error {
 	return g.Wait()
 }
 
-func (m *Node) close(ctx context.Context) error {
+// reportReadiness marks the KV service as serving only while Raft knows of a
+// leader. The empty service, which liveness checks, stays serving so that a
+// leader election does not get every node restarted.
+func (n *Node) reportReadiness(ctx context.Context) {
+	ticker := time.NewTicker(readinessInterval)
+	defer ticker.Stop()
+	for {
+		status := healthpb.HealthCheckResponse_NOT_SERVING
+		if n.raft.HasLeader() {
+			status = healthpb.HealthCheckResponse_SERVING
+		}
+		n.health.SetServingStatus(kvServiceName, status)
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (n *Node) close(ctx context.Context) error {
+	n.health.Shutdown()
+
 	var errs []error
 
-	if err := m.metricsServer.Shutdown(ctx); err != nil {
+	if err := n.metricsServer.Shutdown(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("shutting down metrics server: %w", err))
 	}
 
-	if err := m.membership.Leave(); err != nil {
+	if err := n.membership.Leave(); err != nil {
 		errs = append(errs, fmt.Errorf("leaving cluster: %w", err))
 	}
 
-	if err := m.node.Close(); err != nil {
+	if err := n.raft.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("closing raft: %w", err))
 	}
 
-	m.grpcServer.GracefulStop()
+	n.grpcServer.GracefulStop()
 
-	if err := m.meterProvider.Shutdown(ctx); err != nil {
+	if err := n.meterProvider.Shutdown(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("shutting down meter provider: %w", err))
 	}
 
 	return errors.Join(errs...)
 }
+
+var kvServiceName = api.KV_ServiceDesc.ServiceName
 
 type sharedListener struct {
 	net.Listener

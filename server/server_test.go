@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -36,7 +37,7 @@ func mustStartServer(t *testing.T, r *kvtest.Replicator) (api.KVClient, *grpc.Se
 	if err != nil {
 		t.Fatalf("Setup: net.Listen(): %v", err)
 	}
-	srv := server.New(kv.NewService(r.Store, r, time.Now), cluster{}, log.Logger)
+	srv := server.New(kv.NewService(r.Store, r, time.Now), cluster{}, health.NewServer(), log.Logger)
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(srv.Stop)
 

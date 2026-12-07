@@ -13,7 +13,7 @@ import (
 )
 
 type testNode struct {
-	*consensus.Node
+	*consensus.Raft
 	store *kv.Store
 	addr  string
 }
@@ -37,7 +37,7 @@ func newNode(t *testing.T, id string, bootstrap bool) *testNode {
 		t.Fatalf("Setup: consensus.New() for %s: %v", id, err)
 	}
 	t.Cleanup(func() { _ = node.Close() })
-	return &testNode{Node: node, store: store, addr: addr}
+	return &testNode{Raft: node, store: store, addr: addr}
 }
 
 func TestReplication(t *testing.T) {
@@ -139,6 +139,28 @@ func TestNotLeaderNamesLeader(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), leader.addr) {
 		t.Errorf("follower Propose() = %q, want it to name the leader at %q", err, leader.addr)
+	}
+}
+
+func TestHasLeader(t *testing.T) {
+	t.Parallel()
+
+	leader := newNode(t, "node-1", true)
+	if err := leader.WaitForLeader(5 * time.Second); err != nil {
+		t.Fatalf("Setup: WaitForLeader(): %v", err)
+	}
+	follower := newNode(t, "node-2", false)
+	if err := leader.Join("node-2", follower.addr); err != nil {
+		t.Fatalf("Setup: Join(%q): %v", "node-2", err)
+	}
+	alone := newNode(t, "node-3", false)
+
+	waitFor(t, "the follower to see the leader", follower.HasLeader)
+	if !leader.HasLeader() {
+		t.Errorf("leader HasLeader() = false, want true")
+	}
+	if alone.HasLeader() {
+		t.Errorf("HasLeader() on a node outside any cluster = true, want false")
 	}
 }
 
