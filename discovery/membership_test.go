@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/serf/serf"
+
 	"github.com/dynamic-calm/mokv/discovery"
 )
 
@@ -146,4 +148,64 @@ func waitForLeave(t *testing.T, h *testHandler, name string) {
 	case <-time.After(3 * time.Second):
 		t.Fatalf("timeout waiting for leave of %q", name)
 	}
+}
+
+func TestRetryJoin(t *testing.T) {
+	selfAddr, seedAddr := freeAddr(t), freeAddr(t)
+	m, err := discovery.New(&testHandler{}, discovery.Config{
+		NodeName:       "1",
+		BindAddr:       selfAddr,
+		RPCAddr:        "127.0.0.1:0",
+		StartJoinAddrs: []string{selfAddr, seedAddr},
+	})
+	if err != nil {
+		t.Fatalf("discovery.New() with no seed running = %v, want nil", err)
+	}
+	t.Cleanup(func() { _ = m.Leave() })
+
+	h := &testHandler{joins: make(chan map[string]string, 1)}
+	seed, err := discovery.New(h, discovery.Config{NodeName: "0", BindAddr: seedAddr, RPCAddr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatalf("Setup: discovery.New() for seed: %v", err)
+	}
+	t.Cleanup(func() { _ = seed.Leave() })
+
+	waitForJoin(t, h, "1")
+	deadline := time.Now().Add(5 * time.Second)
+	for aliveMembers(m) != 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("alive members after retrying join = %d, want 2", aliveMembers(m))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestLeaveRightAfterJoin(t *testing.T) {
+	members, handler := setupMember(t, nil)
+	members, _ = setupMember(t, members)
+
+	if err := members[1].Leave(); err != nil {
+		t.Fatalf("Leave() = %v, want nil", err)
+	}
+	waitForLeave(t, handler, "1")
+}
+
+func aliveMembers(m *discovery.Membership) int {
+	n := 0
+	for _, member := range m.Members() {
+		if member.Status == serf.StatusAlive {
+			n++
+		}
+	}
+	return n
+}
+
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Setup: net.Listen(): %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	return ln.Addr().String()
 }

@@ -142,6 +142,20 @@ func TestLeaderShutdown(t *testing.T) {
 	}
 }
 
+func TestFollowersStartFirst(t *testing.T) {
+	t.Parallel()
+
+	leader := newConfig(t, "node-0", true)
+	followers := []*mokv.Config{newConfig(t, "node-1", false), newConfig(t, "node-2", false)}
+	for _, cfg := range followers {
+		cfg.StartJoinAddrs = []string{leader.BindAddr}
+		startNode(t, t.Context(), cfg)
+	}
+	startNode(t, t.Context(), leader)
+
+	waitForServers(t, followers[0], 3)
+}
+
 const kvService = "api.KV"
 
 func newConfig(t *testing.T, name string, bootstrap bool) *mokv.Config {

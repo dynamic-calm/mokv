@@ -7,6 +7,7 @@ import (
 	stdlog "log"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/dynamic-calm/mokv/logger"
 	"github.com/hashicorp/memberlist"
@@ -14,7 +15,10 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-const rpcAddrTag = "rpc_addr"
+const (
+	rpcAddrTag        = "rpc_addr"
+	retryJoinInterval = time.Second
+)
 
 // Handler is notified when members join or leave the cluster.
 type Handler interface {
@@ -31,7 +35,8 @@ type Config struct {
 	// RPCAddr is the address the node serves RPCs and Raft on. It is passed
 	// to the Handler of other members when this node joins.
 	RPCAddr string
-	// StartJoinAddrs are the Serf addresses of existing members to join.
+	// StartJoinAddrs are the Serf addresses of members to join. They may
+	// include this member's own address and members that are not up yet.
 	StartJoinAddrs []string
 }
 
@@ -42,12 +47,16 @@ type Membership struct {
 	handler Handler
 	events  chan serf.Event
 	done    chan struct{}
+	stop    chan struct{}
+	joining sync.WaitGroup
 	leave   sync.Once
 	err     error
 }
 
 // New starts Serf and joins the cluster through cfg.StartJoinAddrs, if any.
-// Other members joining and leaving are reported to h until Leave is called.
+// Joining happens in the background and is retried until it succeeds or
+// Leave is called, so that members can start in any order. Other members
+// joining and leaving are reported to h until Leave is called.
 func New(h Handler, cfg Config) (*Membership, error) {
 	addr, err := net.ResolveTCPAddr("tcp", cfg.BindAddr)
 	if err != nil {
@@ -65,6 +74,7 @@ func New(h Handler, cfg Config) (*Membership, error) {
 		handler: h,
 		events:  make(chan serf.Event),
 		done:    make(chan struct{}),
+		stop:    make(chan struct{}),
 	}
 	config := serf.DefaultConfig()
 	config.Init()
@@ -81,9 +91,7 @@ func New(h Handler, cfg Config) (*Membership, error) {
 	go m.handleEvents()
 
 	if len(cfg.StartJoinAddrs) > 0 {
-		if _, err := m.serf.Join(cfg.StartJoinAddrs, true); err != nil {
-			return nil, err
-		}
+		m.joining.Go(func() { m.retryJoin(cfg.StartJoinAddrs) })
 	}
 	return m, nil
 }
@@ -118,12 +126,38 @@ func (m *Membership) Members() []serf.Member {
 func (m *Membership) Leave() error {
 	m.leave.Do(func() {
 		defer close(m.done)
+		// A join still in flight would broadcast after the leave and make
+		// other members see this one as alive again.
+		close(m.stop)
+		m.joining.Wait()
 		if m.err = m.serf.Leave(); m.err != nil {
 			return
 		}
 		m.err = m.serf.Shutdown()
 	})
 	return m.err
+}
+
+// retryJoin joins addrs until this member knows of another one. Serf reports
+// success for an address that resolves to this member alone, such as a
+// Kubernetes Service with no other pod yet, so success alone is not enough.
+func (m *Membership) retryJoin(addrs []string) {
+	ticker := time.NewTicker(retryJoinInterval)
+	defer ticker.Stop()
+	for {
+		if _, err := m.serf.Join(addrs, true); err != nil {
+			log.Warn().Err(err).Strs("addrs", addrs).Msg("failed to join cluster, will retry")
+		} else if m.serf.NumNodes() > 1 {
+			log.Info().Int("members", m.serf.NumNodes()).Msg("joined cluster")
+			return
+		}
+
+		select {
+		case <-m.stop:
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func (m *Membership) handleEvents() {
