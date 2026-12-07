@@ -2,6 +2,8 @@
 package discovery
 
 import (
+	"errors"
+	"fmt"
 	stdlog "log"
 	"net"
 	"sync"
@@ -86,6 +88,26 @@ func New(h Handler, cfg Config) (*Membership, error) {
 	return m, nil
 }
 
+// Reconcile reports every other live member to the Handler as joined and
+// every other member that left as left. It lets the Handler catch up on
+// events it failed to handle, such as joins it received before it could act
+// on them.
+func (m *Membership) Reconcile() error {
+	var errs []error
+	for _, member := range m.serf.Members() {
+		if member.Name == m.serf.LocalMember().Name {
+			continue
+		}
+		switch member.Status {
+		case serf.StatusAlive:
+			errs = append(errs, m.notifyJoin(member))
+		case serf.StatusLeft:
+			errs = append(errs, m.notifyLeave(member))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // Members returns the current members of the cluster.
 func (m *Membership) Members() []serf.Member {
 	return m.serf.Members()
@@ -132,14 +154,28 @@ func (m *Membership) handleEvents() {
 
 func (m *Membership) handleJoin(member serf.Member) {
 	log.Info().Str("member", member.Name).Str("addr", member.Addr.String()).Msg("member joined")
-	if err := m.handler.Join(member.Name, member.Tags[rpcAddrTag]); err != nil {
-		log.Error().Err(err).Str("member", member.Name).Msg("failed to handle join")
+	if err := m.notifyJoin(member); err != nil {
+		log.Error().Err(err).Msg("failed to handle join")
 	}
 }
 
 func (m *Membership) handleLeave(member serf.Member) {
 	log.Info().Str("member", member.Name).Str("addr", member.Addr.String()).Msg("member left")
-	if err := m.handler.Leave(member.Name); err != nil {
-		log.Error().Err(err).Str("member", member.Name).Msg("failed to handle leave")
+	if err := m.notifyLeave(member); err != nil {
+		log.Error().Err(err).Msg("failed to handle leave")
 	}
+}
+
+func (m *Membership) notifyJoin(member serf.Member) error {
+	if err := m.handler.Join(member.Name, member.Tags[rpcAddrTag]); err != nil {
+		return fmt.Errorf("joining member %q: %w", member.Name, err)
+	}
+	return nil
+}
+
+func (m *Membership) notifyLeave(member serf.Member) error {
+	if err := m.handler.Leave(member.Name); err != nil {
+		return fmt.Errorf("removing member %q: %w", member.Name, err)
+	}
+	return nil
 }

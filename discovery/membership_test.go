@@ -97,3 +97,53 @@ func TestMembership(t *testing.T) {
 		t.Fatal("timeout waiting for leave")
 	}
 }
+
+func TestReconcile(t *testing.T) {
+	members, handler := setupMember(t, nil)
+	members, _ = setupMember(t, members)
+	waitForJoin(t, handler, "1")
+
+	if err := members[0].Reconcile(); err != nil {
+		t.Fatalf("Reconcile() = %v, want nil", err)
+	}
+	waitForJoin(t, handler, "1")
+
+	if err := members[1].Leave(); err != nil {
+		t.Fatalf("Leave() = %v, want nil", err)
+	}
+	waitForLeave(t, handler, "1")
+
+	if err := members[0].Reconcile(); err != nil {
+		t.Fatalf("Reconcile() after member left = %v, want nil", err)
+	}
+	waitForLeave(t, handler, "1")
+	select {
+	case join := <-handler.joins:
+		t.Errorf("Reconcile() after member left reported join %v, want none", join)
+	default:
+	}
+}
+
+func waitForJoin(t *testing.T, h *testHandler, name string) {
+	t.Helper()
+	select {
+	case join := <-h.joins:
+		if join["name"] != name {
+			t.Fatalf("Join() handled %q, want %q", join["name"], name)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timeout waiting for join of %q", name)
+	}
+}
+
+func waitForLeave(t *testing.T, h *testHandler, name string) {
+	t.Helper()
+	select {
+	case leave := <-h.leaves:
+		if leave != name {
+			t.Fatalf("Leave() handled %q, want %q", leave, name)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timeout waiting for leave of %q", name)
+	}
+}
