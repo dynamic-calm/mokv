@@ -41,8 +41,15 @@ type kvServer struct {
 }
 
 // New returns a gRPC server that serves svc and cluster through the KV API,
-// along with health checks. Requests are logged to logger.
-func New(svc KV, cluster Cluster, logger zerolog.Logger, opts ...grpc.ServerOption) *grpc.Server {
+// along with health checks reported by healthSrv. Requests are logged to
+// logger.
+func New(
+	svc KV,
+	cluster Cluster,
+	healthSrv *health.Server,
+	logger zerolog.Logger,
+	opts ...grpc.ServerOption,
+) *grpc.Server {
 	logOpts := []logging.Option{
 		logging.WithLogOnEvents(logging.FinishCall),
 		logging.WithLevels(logging.DefaultServerCodeToLevel),
@@ -63,8 +70,6 @@ func New(svc KV, cluster Cluster, logger zerolog.Logger, opts ...grpc.ServerOpti
 	)
 	s := grpc.NewServer(opts...)
 
-	healthSrv := health.NewServer()
-	healthSrv.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 	healthpb.RegisterHealthServer(s, healthSrv)
 
 	api.RegisterKVServer(s, &kvServer{svc: svc, cluster: cluster})

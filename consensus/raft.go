@@ -30,7 +30,7 @@ const (
 // ErrLeaderTimeout is returned when no leader is elected in time.
 var ErrLeaderTimeout = errors.New("timed out waiting for leader")
 
-// Config configures a Node.
+// Config configures a Raft.
 type Config struct {
 	// ID uniquely identifies the node in the cluster.
 	ID string
@@ -45,32 +45,33 @@ type Config struct {
 	Bootstrap bool
 }
 
-// Node is a Raft node that applies replicated commands to a kv.Store.
-type Node struct {
+// Raft is this node's member of the Raft cluster. It applies replicated
+// commands to a kv.Store.
+type Raft struct {
 	id   raft.ServerID
 	raft *raft.Raft
 }
 
-var _ kv.Replicator = (*Node)(nil)
+var _ kv.Replicator = (*Raft)(nil)
 
-// New starts a Raft node that applies replicated commands to store.
-func New(store *kv.Store, cfg Config) (*Node, error) {
+// New starts a Raft member that applies replicated commands to store.
+func New(store *kv.Store, cfg Config) (*Raft, error) {
 	r, err := newRaft(&fsm{store: store}, cfg)
 	if err != nil {
 		return nil, err
 	}
-	return &Node{id: raft.ServerID(cfg.ID), raft: r}, nil
+	return &Raft{id: raft.ServerID(cfg.ID), raft: r}, nil
 }
 
 // Propose replicates cmds and returns once they are applied on this node.
 // All commands are submitted before waiting so Raft can batch them. The Raft
 // enqueue timeout is bounded by the context deadline, if any.
-func (n *Node) Propose(ctx context.Context, cmds ...kv.Command) error {
+func (r *Raft) Propose(ctx context.Context, cmds ...kv.Command) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !n.IsLeader() {
-		return n.notLeader()
+	if !r.IsLeader() {
+		return r.notLeader()
 	}
 	entries := make([][]byte, len(cmds))
 	for i, cmd := range cmds {
@@ -87,7 +88,7 @@ func (n *Node) Propose(ctx context.Context, cmds ...kv.Command) error {
 	}
 	futures := make([]raft.ApplyFuture, len(entries))
 	for i, b := range entries {
-		futures[i] = n.raft.Apply(b, timeout)
+		futures[i] = r.raft.Apply(b, timeout)
 	}
 
 	var errs []error
@@ -95,7 +96,7 @@ func (n *Node) Propose(ctx context.Context, cmds ...kv.Command) error {
 		err := f.Error()
 		switch {
 		case errors.Is(err, raft.ErrNotLeader):
-			errs = append(errs, n.notLeader())
+			errs = append(errs, r.notLeader())
 		case err != nil:
 			errs = append(errs, err)
 		default:
@@ -108,17 +109,17 @@ func (n *Node) Propose(ctx context.Context, cmds ...kv.Command) error {
 }
 
 // IsLeader reports whether this node is the Raft leader.
-func (n *Node) IsLeader() bool {
-	return n.raft.State() == raft.Leader
+func (r *Raft) IsLeader() bool {
+	return r.raft.State() == raft.Leader
 }
 
 // Servers returns the servers in the Raft configuration.
-func (n *Node) Servers() ([]kv.Server, error) {
-	future := n.raft.GetConfiguration()
+func (r *Raft) Servers() ([]kv.Server, error) {
+	future := r.raft.GetConfiguration()
 	if err := future.Error(); err != nil {
 		return nil, fmt.Errorf("getting raft configuration: %w", err)
 	}
-	_, leaderID := n.raft.LeaderWithID()
+	_, leaderID := r.raft.LeaderWithID()
 	var servers []kv.Server
 	for _, s := range future.Configuration().Servers {
 		servers = append(servers, kv.Server{
@@ -132,16 +133,16 @@ func (n *Node) Servers() ([]kv.Server, error) {
 
 // Join adds the node with id at addr to the cluster as a voter. It must run
 // on the leader; elsewhere it returns an error wrapping kv.ErrNotLeader.
-func (n *Node) Join(id, addr string) error {
+func (r *Raft) Join(id, addr string) error {
 	log.Info().Str("id", id).Str("addr", addr).Msg("attempting to join")
 
-	if !n.IsLeader() {
-		return n.notLeader()
+	if !r.IsLeader() {
+		return r.notLeader()
 	}
 
 	serverID := raft.ServerID(id)
 	serverAddr := raft.ServerAddress(addr)
-	future := n.raft.GetConfiguration()
+	future := r.raft.GetConfiguration()
 	if err := future.Error(); err != nil {
 		return fmt.Errorf("getting raft configuration: %w", err)
 	}
@@ -152,7 +153,7 @@ func (n *Node) Join(id, addr string) error {
 		}
 	}
 
-	if err := n.raft.AddVoter(serverID, serverAddr, 0, raftTimeout).Error(); err != nil {
+	if err := r.raft.AddVoter(serverID, serverAddr, 0, raftTimeout).Error(); err != nil {
 		return fmt.Errorf("adding voter %q: %w", id, err)
 	}
 	log.Info().Str("id", id).Msg("successfully added voter")
@@ -160,12 +161,18 @@ func (n *Node) Join(id, addr string) error {
 }
 
 // Leave removes the node with id from the cluster.
-func (n *Node) Leave(id string) error {
-	return n.raft.RemoveServer(raft.ServerID(id), 0, 0).Error()
+func (r *Raft) Leave(id string) error {
+	return r.raft.RemoveServer(raft.ServerID(id), 0, 0).Error()
+}
+
+// HasLeader reports whether the node knows of a Raft leader.
+func (r *Raft) HasLeader() bool {
+	addr, _ := r.raft.LeaderWithID()
+	return addr != ""
 }
 
 // WaitForLeader blocks until the node sees a leader or timeout passes.
-func (n *Node) WaitForLeader(timeout time.Duration) error {
+func (r *Raft) WaitForLeader(timeout time.Duration) error {
 	timeoutc := time.After(timeout)
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
@@ -174,7 +181,7 @@ func (n *Node) WaitForLeader(timeout time.Duration) error {
 		case <-timeoutc:
 			return ErrLeaderTimeout
 		case <-ticker.C:
-			if n.raft.Leader() != "" {
+			if r.HasLeader() {
 				return nil
 			}
 		}
@@ -182,28 +189,28 @@ func (n *Node) WaitForLeader(timeout time.Duration) error {
 }
 
 // Close hands leadership over if this node leads other voters, then shuts
-// the node down. The node is shut down even if the handover fails.
-func (n *Node) Close() error {
+// Raft down. Raft is shut down even if the handover fails.
+func (r *Raft) Close() error {
 	var errs []error
-	if n.IsLeader() {
-		if err := n.transferLeadership(); err != nil {
+	if r.IsLeader() {
+		if err := r.transferLeadership(); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	if err := n.raft.Shutdown().Error(); err != nil {
+	if err := r.raft.Shutdown().Error(); err != nil {
 		errs = append(errs, fmt.Errorf("shutting down raft: %w", err))
 	}
 	return errors.Join(errs...)
 }
 
-func (n *Node) transferLeadership() error {
-	future := n.raft.GetConfiguration()
+func (r *Raft) transferLeadership() error {
+	future := r.raft.GetConfiguration()
 	if err := future.Error(); err != nil {
 		return fmt.Errorf("getting raft configuration: %w", err)
 	}
 	for _, s := range future.Configuration().Servers {
-		if s.ID != n.id && s.Suffrage == raft.Voter {
-			if err := n.raft.LeadershipTransfer().Error(); err != nil {
+		if s.ID != r.id && s.Suffrage == raft.Voter {
+			if err := r.raft.LeadershipTransfer().Error(); err != nil {
 				return fmt.Errorf("transferring leadership: %w", err)
 			}
 			return nil
@@ -212,8 +219,8 @@ func (n *Node) transferLeadership() error {
 	return nil
 }
 
-func (n *Node) notLeader() error {
-	return fmt.Errorf("%w: leader is %q", kv.ErrNotLeader, n.raft.Leader())
+func (r *Raft) notLeader() error {
+	return fmt.Errorf("%w: leader is %q", kv.ErrNotLeader, r.raft.Leader())
 }
 
 func newRaft(f raft.FSM, cfg Config) (*raft.Raft, error) {

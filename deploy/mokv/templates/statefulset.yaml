@@ -47,6 +47,7 @@ spec:
         readinessProbe:
           grpc:
             port: {{ .Values.rpcPort }}
+            service: api.KV
           initialDelaySeconds: 5
           periodSeconds: 10
         livenessProbe:
