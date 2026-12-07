@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"os"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -20,7 +20,8 @@ import (
 
 func TestRunE2E(t *testing.T) {
 	ctx := t.Context()
-	cfg := startNode(t, ctx, true)
+	cfg := newConfig(t, "node-0", true)
+	startNode(t, ctx, cfg)
 
 	c, err := client.New(fmt.Sprintf("%s://127.0.0.1:%d", client.Scheme, cfg.RPCPort))
 	if err != nil {
@@ -95,7 +96,8 @@ func TestHealth(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			cfg := startNode(t, t.Context(), tc.bootstrap)
+			cfg := newConfig(t, "node-0", tc.bootstrap)
+			startNode(t, t.Context(), cfg)
 			waitForStatus(t, watchHealth(t, cfg, tc.service), tc.want)
 		})
 	}
@@ -105,7 +107,8 @@ func TestHealthOnShutdown(t *testing.T) {
 	t.Parallel()
 
 	ctx, stop := context.WithCancel(t.Context())
-	cfg := startNode(t, ctx, true)
+	cfg := newConfig(t, "node-0", true)
+	startNode(t, ctx, cfg)
 	stream := watchHealth(t, cfg, kvService)
 	waitForStatus(t, stream, healthpb.HealthCheckResponse_SERVING)
 
@@ -113,29 +116,78 @@ func TestHealthOnShutdown(t *testing.T) {
 	waitForStatus(t, stream, healthpb.HealthCheckResponse_NOT_SERVING)
 }
 
+func TestLeaderShutdown(t *testing.T) {
+	t.Parallel()
+
+	leaderCtx, stopLeader := context.WithCancel(t.Context())
+	leader := newConfig(t, "node-0", true)
+	startNode(t, leaderCtx, leader)
+	followers := []*mokv.Config{newConfig(t, "node-1", false), newConfig(t, "node-2", false)}
+	for _, cfg := range followers {
+		cfg.StartJoinAddrs = []string{leader.BindAddr}
+		startNode(t, t.Context(), cfg)
+	}
+	for _, s := range waitForServers(t, followers[0], 3) {
+		if s.IsLeader && s.ID != leader.NodeName {
+			t.Fatalf("Setup: leader is %q, want %q", s.ID, leader.NodeName)
+		}
+	}
+
+	stopLeader()
+
+	for _, s := range waitForServers(t, followers[0], 2) {
+		if s.ID == leader.NodeName {
+			t.Errorf("Servers() after the leader shut down contains %q, want it removed", s.ID)
+		}
+	}
+}
+
 const kvService = "api.KV"
 
-func startNode(t *testing.T, ctx context.Context, bootstrap bool) *mokv.Config {
+func newConfig(t *testing.T, name string, bootstrap bool) *mokv.Config {
 	t.Helper()
-	hostname, err := os.Hostname()
-	if err != nil {
-		t.Fatalf("Setup: os.Hostname(): %v", err)
-	}
 	ports := freePorts(t, 3)
-	cfg := &mokv.Config{
+	return &mokv.Config{
 		DataDir:     t.TempDir(),
-		NodeName:    hostname,
+		NodeName:    name,
 		BindAddr:    net.JoinHostPort("127.0.0.1", strconv.Itoa(ports[0])),
 		RPCPort:     ports[1],
 		MetricsPort: ports[2],
 		Bootstrap:   bootstrap,
 	}
+}
+
+func startNode(t *testing.T, ctx context.Context, cfg *mokv.Config) {
+	t.Helper()
 	n, err := mokv.New(cfg)
 	if err != nil {
-		t.Fatalf("Setup: mokv.New(): %v", err)
+		t.Fatalf("Setup: mokv.New(%q): %v", cfg.NodeName, err)
 	}
 	go func() { _ = n.Listen(ctx) }()
-	return cfg
+}
+
+// waitForServers waits until the node at cfg sees want servers, one of them
+// the leader.
+func waitForServers(t *testing.T, cfg *mokv.Config, want int) []client.Server {
+	t.Helper()
+	c, err := client.New(fmt.Sprintf("127.0.0.1:%d", cfg.RPCPort))
+	if err != nil {
+		t.Fatalf("Setup: client.New(): %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	var servers []client.Server
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		servers, err = c.Servers(t.Context())
+		hasLeader := slices.ContainsFunc(servers, func(s client.Server) bool { return s.IsLeader })
+		if err == nil && len(servers) == want && hasLeader {
+			return servers
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("%s Servers() = %+v, %v; want %d servers with a leader", cfg.NodeName, servers, err, want)
+	return nil
 }
 
 func watchHealth(t *testing.T, cfg *mokv.Config, service string) healthpb.Health_WatchClient {
